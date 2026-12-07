@@ -213,6 +213,25 @@ test('the settings pane changes the language, kept in the store and applied to t
   expect((calls as any).lastArgs?.language).toBe('ja')
 })
 
+test('Claude\'s language picked in the pane goes with the next call, shows on the toggle and keeps its own saved translations', { options: { api_key: 'k' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const calls = translator(on)
+  const kept = store(on)
+  on('ui.render', { component: 'Pane' }, async ($, e) => $.ui.resolve(e).Box({}))
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e) => $.ui.resolve(e).Box({}))
+  on('prompt.submit', async ($, e) => ({ text: e.text }))
+  const band = () => $.ui.render({ component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isWorking: false } } as any)
+  expect(shows(await band(), '简→繁')).toBe(false)
+  expect(shows(await pane($), '繁體中文')).toBe(true)
+  await ($.ui as any).select({ plugin: 'fanyi', key: 'fanyi-claude-language', value: 'zh-Hant' })
+  expect((kept.get('settings') as any).claude_language).toBe('zh-Hant')
+  expect(shows(await band(), '简→繁')).toBe(true)
+  await $.prompt.submit({ text: '帮我看看内存问题' } as any)
+  expect((calls as any).lastArgs?.claude_language).toBe('zh-Hant')
+  await clock.advance(5000)
+  expect(kept.has('translations:api:deepseek-v4.1-flash:zh-Hans>zh-Hant')).toBe(true)
+})
+
 test('picking Apple on-device where it is unavailable keeps the engine and says why', { options: { api_key: 'k' } }, async ($, on) => {
   const clock = mock.clock(on)
   translator(on, { apple: { available: false, reason: 'Apple Translation needs macOS' } })
