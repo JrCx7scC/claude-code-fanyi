@@ -414,6 +414,9 @@ async function streamApi(job, args, settings) {
 // Chinese in a script: toward Claude, the user's Chinese in Claude's script; toward the user,
 // Claude's Chinese in the user's script. { skipped } when it's already in that script; null when
 // this doesn't apply and the engine translates it as usual. Code, link targets and URLs are kept.
+// Text in quotes, captured whole: "…" “…” 「…」 『…』 '…' ‘…’
+const QUOTED = /("[^"\n]*"|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|'[^'\n]*'|‘[^’\n]*’)/
+
 function convertLocally(text, to, settings) {
   const user = describeLanguage(settings.language)
   const target = to === 'en' ? describeLanguage(settings.claude_language) : user
@@ -429,7 +432,10 @@ function convertLocally(text, to, settings) {
     if (!letters || han / letters < 0.5) return null
   }
   const { segments, rebuild } = splitMarkdown(text)
-  const out = rebuild(segments.map((s) => convertChinese(s, target.script)))
+  // Toward Claude, quoted text is what the user wants verbatim (a message, a string to search
+  // for), so it's sent as typed
+  const convert = (s) => (to === 'en' ? s.split(QUOTED).map((p, i) => (i % 2 ? p : convertChinese(p, target.script))).join('') : convertChinese(s, target.script))
+  const out = rebuild(segments.map(convert))
   return out === text ? { skipped: true } : { text: out }
 }
 
