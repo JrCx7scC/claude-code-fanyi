@@ -2,6 +2,7 @@
 // A dependency-free stdio MCP server that translates for the fanyi mod, through either
 // - an OpenAI-compatible Chat Completions API, or
 // - Apple's on-device Translation framework (macOS), through the bundled Swift helper,
+// - OpenCC's dictionaries, between Simplified and Traditional Chinese, on this machine,
 // and decides whether a text needs translating at all.
 //
 // The mod passes its settings (engine, language, detection, API host and model) with every call,
@@ -14,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
+import { convertChinese } from './chinese.mjs'
 import { proseOf, splitMarkdown } from './markdown.mjs'
 
 const CONFIG_KEY = process.env.FANYI_API_KEY || ''
@@ -21,6 +23,7 @@ const DISABLE_THINKING = process.env.FANYI_DISABLE_THINKING !== 'false'
 const DEFAULTS = {
   engine: 'api',
   language: 'zh-Hans',
+  claude_language: 'en',
   detection: 'device',
   base_url: process.env.FANYI_BASE_URL || 'https://opencode.ai/zen/go/v1',
   model: process.env.FANYI_MODEL || 'deepseek-v4.1-flash',
@@ -38,6 +41,7 @@ const INTERNAL = 'Internal helper for the fanyi mod. Do not call this tool.'
 const SETTINGS = {
   engine: { type: 'string', enum: ['api', 'apple'] },
   language: { type: 'string', description: 'The user language: a BCP 47 tag or a name' },
+  claude_language: { type: 'string', description: 'The language Claude is written to in: en, or a BCP 47 tag' },
   detection: { type: 'string', enum: ['device', 'model'] },
   base_url: { type: 'string', description: 'OpenAI-compatible API base URL' },
   model: { type: 'string', description: 'Model id at that API' },
@@ -46,7 +50,8 @@ const TRANSLATE_INPUT = {
   type: 'object',
   properties: {
     text: { type: 'string' },
-    // en: the user's text, for Claude; local: Claude's text, for the user
+    // en: the user's text, for Claude (in Claude's language, English unless set); local:
+    // Claude's text, for the user
     to: { type: 'string', enum: ['en', 'local'] },
     session: { type: 'string', description: 'Stable per-conversation id, sent as x-opencode-session' },
     ...SETTINGS,
@@ -105,10 +110,10 @@ function describeLanguage(value) {
     const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(value) || value
     const scripts = { Hans: 'Han', Hant: 'Han', Jpan: 'Han|Hiragana|Katakana', Kore: 'Hangul|Han' }[locale.script] || locale.script
     const pattern = locale.script === 'Latn' ? null : new RegExp(scripts.split('|').map((s) => `\\p{Script=${s}}`).join('|'), 'gu')
-    info = { name, tag: value, base: locale.language, isEnglish: locale.language === 'en', pattern }
+    info = { name, tag: value, base: locale.language, script: locale.script, isEnglish: locale.language === 'en', pattern }
   } catch {
     // Not a tag: used as the name, and neither the script nor Apple's frameworks can help
-    info = { name: value, tag: null, base: null, isEnglish: false, pattern: null }
+    info = { name: value, tag: null, base: null, script: null, isEnglish: false, pattern: null }
   }
   languages.set(value, info)
   return info
@@ -150,7 +155,7 @@ async function needsTranslation(text, to, settings) {
     const { language, confidence } = await helper({ op: 'detect', text })
     // Too short or mixed to tell: leave it as it is
     if (!language || confidence < MIN_CONFIDENCE) return false
-    return to === 'en' ? baseOf(language) !== 'en' : baseOf(language) !== lang.base
+    return baseOf(language) !== (to === 'en' ? describeLanguage(settings.claude_language).base : lang.base)
   }
   return null
 }
@@ -225,7 +230,7 @@ async function translateApple({ text, to }, settings) {
   const lang = describeLanguage(settings.language)
   if (!lang.tag) throw new Error('Apple Translation needs the language as a tag such as zh-Hans, not a name')
   let from = lang.tag
-  let target = 'en'
+  let target = describeLanguage(settings.claude_language).tag || 'en'
   if (to === 'local') {
     // Claude usually writes English; ask the recognizer in case it didn't
     const { language, confidence } = await helper({ op: 'detect', text: proseOf(text) })
@@ -296,10 +301,10 @@ async function apiKeyStatus() {
 // ---------------------------------------------------------------------------------------------
 // API
 
-function prompts(lang) {
+function prompts(lang, claude) {
   const rules = `Keep code, file paths, commands, identifiers and markdown unchanged. Output only the translation. If the text is already written entirely in the target language, output exactly ${SKIP} and nothing else.`
   return {
-    en: `The user of a coding assistant writes in ${lang.name}. Translate the text into natural English for the assistant. ${rules}`,
+    en: `The user of a coding assistant writes in ${lang.name}. Translate the text into natural ${claude.name} for the assistant. ${rules}`,
     local: `Translate the text into ${lang.name}. ${rules}`,
   }
 }
@@ -341,7 +346,7 @@ async function chat(args, settings, stream) {
 }
 
 async function request({ text, to, session }, settings, stream) {
-  const system = prompts(describeLanguage(settings.language))[to]
+  const system = prompts(describeLanguage(settings.language), describeLanguage(settings.claude_language))[to]
   if (!system) throw new Error('Unsupported direction: ' + to)
   return fetch(baseUrl(settings.base_url) + '/chat/completions', {
     method: 'POST',
@@ -403,11 +408,74 @@ async function streamApi(job, args, settings) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Chinese: Simplified and Traditional, converted on this machine
+
+// The text converted to the other Chinese script, when it's Chinese and the side it goes to reads
+// Chinese in a script: toward Claude, the user's Chinese in Claude's script; toward the user,
+// Claude's Chinese in the user's script. { skipped } when it's already in that script; null when
+// this doesn't apply and the engine translates it as usual. Code, link targets and URLs are kept.
+// Text in quotes, captured whole: "…" “…” 「…」 『…』 '…' ‘…’
+const QUOTED = /("[^"\n]*"|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|'[^'\n]*'|‘[^’\n]*’)/
+
+const isChineseScript = (lang) => lang.base === 'zh' && ['Hans', 'Hant'].includes(lang.script)
+
+// Whether a text is mostly Chinese, judged on its prose
+function isMostlyChinese(text) {
+  const prose = proseOf(text)
+  const letters = (prose.match(/\p{L}/gu) || []).length
+  return letters > 0 && (prose.match(/\p{Script=Han}/gu) || []).length / letters >= 0.5
+}
+
+// Text converted to a Chinese script, its code, link targets and URLs kept
+function toScript(text, script) {
+  const { segments, rebuild } = splitMarkdown(text)
+  return rebuild(segments.map((s) => convertChinese(s, script)))
+}
+
+function convertLocally(text, to, settings) {
+  const user = describeLanguage(settings.language)
+  const target = to === 'en' ? describeLanguage(settings.claude_language) : user
+  if (!isChineseScript(target)) return null
+  if (to === 'en') {
+    // Only what the user wrote in Chinese; anything else goes to the engine
+    if (user.base !== 'zh' || !/\p{Script=Han}/u.test(proseOf(text))) return null
+  } else if (!isMostlyChinese(text)) {
+    // An English reply goes to the engine
+    return null
+  }
+  const { segments, rebuild } = splitMarkdown(text)
+  // Toward Claude, quoted text is what the user wants verbatim (a message, a string to search
+  // for), so it's sent as typed
+  const convert = (s) => (to === 'en' ? s.split(QUOTED).map((p, i) => (i % 2 ? p : convertChinese(p, target.script))).join('') : convertChinese(s, target.script))
+  const out = rebuild(segments.map(convert))
+  return out === text ? { skipped: true } : { text: out }
+}
+
+// The settings to translate a reply with when Claude should have written in Chinese but didn't
+// (an English reply in a Simplified ⇄ Traditional conversation): the engine translates it into
+// Claude's script, and that is converted to the user's here, the same way as Claude's Chinese.
+// The translation must come back mostly Chinese; otherwise it fails, and the mod retries it.
+function fallbackOf(to, settings) {
+  if (to !== 'local') return null
+  const user = describeLanguage(settings.language)
+  const claude = describeLanguage(settings.claude_language)
+  if (!isChineseScript(user) || !isChineseScript(claude)) return null
+  return { settings: { ...settings, language: settings.claude_language }, script: user.script, name: claude.name }
+}
+
+// The fallback's translation checked and converted to the user's script
+function fromFallback(out, fallback) {
+  if (!isMostlyChinese(out)) throw new Error(`The translation into ${fallback.name} came back in another language`)
+  return toScript(out, fallback.script)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tools
 
 const settingsOf = (args) => ({
   engine: args.engine || DEFAULTS.engine,
   language: args.language || DEFAULTS.language,
+  claude_language: args.claude_language || DEFAULTS.claude_language,
   detection: args.detection || DEFAULTS.detection,
   base_url: args.base_url || DEFAULTS.base_url,
   model: args.model || DEFAULTS.model,
@@ -415,11 +483,17 @@ const settingsOf = (args) => ({
 
 async function translate(args) {
   const settings = settingsOf(args)
+  const local = convertLocally(args.text, args.to, settings)
+  if (local) return JSON.stringify(local)
   if ((await needsTranslation(args.text, args.to, settings)) === false) return JSON.stringify({ skipped: true })
-  const out = settings.engine === 'apple' ? await translateApple(args, settings) : await translateApi(args, settings)
+  const fallback = fallbackOf(args.to, settings)
+  const using = fallback ? fallback.settings : settings
+  let out = using.engine === 'apple' ? await translateApple(args, using) : await translateApi(args, using)
   // A model asked to judge sometimes copies the text back instead of answering with the marker
   const same = out.trim() === args.text.trim()
-  return JSON.stringify(out.trim() === SKIP || same ? { skipped: true } : { text: out })
+  if (out.trim() === SKIP || same) return JSON.stringify({ skipped: true })
+  if (fallback) out = fromFallback(out, fallback)
+  return JSON.stringify({ text: out })
 }
 
 // Job id → { text, done, error, skipped }
@@ -428,11 +502,14 @@ let nextJob = 1
 
 async function startJob(args) {
   const settings = settingsOf(args)
-  if ((await needsTranslation(args.text, args.to, settings)) === false) return JSON.stringify({ skipped: true })
+  const local = convertLocally(args.text, args.to, settings)
+  if (local?.skipped) return JSON.stringify(local)
+  if (!local && (await needsTranslation(args.text, args.to, settings)) === false) return JSON.stringify({ skipped: true })
   const id = String(nextJob++)
-  const job = { text: '', done: false, error: null }
+  // Converted here: a job that is already done
+  const job = local ? { text: local.text, done: true, error: null } : { text: '', done: false, error: null, fallback: fallbackOf(args.to, settings) }
   jobs.set(id, job)
-  runJob(job, args, settings)
+  if (!local) runJob(job, args, job.fallback ? job.fallback.settings : settings)
   return JSON.stringify({ job: id })
 }
 
@@ -442,6 +519,7 @@ async function runJob(job, args, settings) {
     if (settings.engine === 'apple') job.text = await translateApple(args, settings)
     else await streamApi(job, args, settings)
     if (!job.text.trim()) throw new Error('The translation came back empty')
+    if (job.fallback && job.text.trim() !== SKIP) fromFallback(job.text, job.fallback)
   } catch (err) {
     job.error = String(err.message || err)
   }
@@ -456,7 +534,9 @@ function pollJob({ job: id }) {
   const text = job.text.trim()
   if (text === SKIP) return JSON.stringify({ skipped: true, done: job.done, error: null })
   // Text that may still turn out to be the skip marker is held back
-  const shown = SKIP.startsWith(text) ? '' : text
+  let shown = SKIP.startsWith(text) ? '' : text
+  // A fallback streams in Claude's script and is shown in the user's
+  if (job.fallback && shown) shown = toScript(shown, job.fallback.script)
   return JSON.stringify({ text: shown, done: job.done, error: job.error })
 }
 

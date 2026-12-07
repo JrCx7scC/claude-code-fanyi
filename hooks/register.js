@@ -1,6 +1,7 @@
-// fanyi: talk to Claude Code in your own language while Claude works in English.
+// fanyi: talk to Claude Code in your own language while Claude works in English, or in
+// Traditional Chinese while you read and write Simplified (and the other way round).
 //
-// - A prompt in your language is translated to English before Claude reads it.
+// - A prompt in your language is translated to Claude's language before Claude reads it.
 // - Each text block of Claude's reply that isn't already in your language gets a streamed
 //   translation drawn under it. It's display-only: the stored conversation stays English.
 // - Whether a text needs translating is decided by the translator server: by script for a
@@ -52,7 +53,7 @@ export function blockKey(text) {
 // The saved translations for the current engine and language, read once per load of the module
 async function loadSaved($) {
   const s = await getSettings($)
-  const key = 'translations:' + (s.engine === 'apple' ? 'apple' : 'api:' + s.model) + ':' + s.language
+  const key = 'translations:' + (s.engine === 'apple' ? 'apple' : 'api:' + s.model) + ':' + s.language + (s.claude_language === 'en' ? '' : '>' + s.claude_language)
   if (!saved || saved.key !== key) {
     const promise = $.store
       .get(key)
@@ -99,6 +100,8 @@ const DEFAULT_SETTINGS = {
   enabled: true,
   engine: 'api',
   language: 'zh-Hans',
+  // The language prompts reach Claude in: English, or a Chinese script, converted on this machine
+  claude_language: 'en',
   detection: 'device',
   base_url: 'https://opencode.ai/zen/go/v1',
   model: 'deepseek-v4.1-flash',
@@ -132,7 +135,7 @@ async function updateSettings($, change) {
   } catch (err) {
     $.ui.log('Could not save the fanyi settings: ' + (err.message || err))
   }
-  if (['engine', 'language', 'base_url', 'model'].some((k) => settings[k] !== prev[k])) {
+  if (['engine', 'language', 'claude_language', 'base_url', 'model'].some((k) => settings[k] !== prev[k])) {
     generation++
     replies.clear()
     phrases.clear()
@@ -145,7 +148,7 @@ async function updateSettings($, change) {
 // The settings the translator server needs with each call
 async function settingArgs($) {
   const s = await getSettings($)
-  return { engine: s.engine, language: s.language, detection: s.detection, base_url: s.base_url, model: s.model }
+  return { engine: s.engine, language: s.language, claude_language: s.claude_language, detection: s.detection, base_url: s.base_url, model: s.model }
 }
 
 // Sets a key and drops the oldest entries past MAX_ENTRIES
@@ -325,9 +328,11 @@ function skipReply($, key) {
   $.ui.invalidate('ui.render')
 }
 
-// Removes a reply's translation box after a failure and reports why
+// Removes a reply's translation box after a failure and reports why. The failure is remembered
+// for this session, so a redraw doesn't start the attempts over; it isn't saved, so a restart or
+// another engine or language tries again.
 function dropReply($, key, err) {
-  replies.delete(key)
+  remember(replies, key, { text: '', done: true, skipped: true, failed: true })
   $.ui.invalidate('ui.render')
   logFailure($, err)
 }
@@ -414,7 +419,13 @@ async function flushPhrases($) {
     }
   }
   for (const key of keys) pending.delete(key)
-  if (!texts || gen !== generation) return
+  if (gen !== generation) return
+  // Given up: drawn untranslated for the rest of this session, not retried on every redraw;
+  // nothing is saved, so a restart tries again
+  if (!texts) {
+    for (const key of keys) remember(phrases, key, '')
+    return
+  }
   keys.forEach((key, i) => {
     remember(phrases, key, texts[i])
     save($, 'replies', blockKey(key), texts[i])
@@ -599,6 +610,20 @@ const LANGUAGES = [
   ['hi', 'हिन्दी'],
   ['ar', 'العربية'],
 ]
+// The languages Claude can be written to. A Chinese script is converted on this machine, from
+// and to your language when it's Chinese too.
+const CLAUDE_LANGUAGES = [
+  ['en', 'English'],
+  ['zh-Hant', '繁體中文'],
+  ['zh-Hans', '简体中文'],
+]
+
+// "简→繁" for the toggle when Claude reads the other Chinese script than you write, else null
+function scriptPair(s) {
+  const label = { 'zh-Hans': '简', 'zh-Hant': '繁' }
+  return label[s.language] && label[s.claude_language] && s.language !== s.claude_language ? label[s.language] + '→' + label[s.claude_language] : null
+}
+
 // Whether Apple's on-device engine can run here: null until the translator has been asked
 let appleCaps = null
 // The API key's state, { isSet, source, hint }: null until asked
@@ -680,6 +705,8 @@ async function chooseEngine($, engine) {
 
 // One line under the pickers explaining the current choice
 function settingsNote(s) {
+  const pair = scriptPair(s)
+  if (pair) return pair + ': Chinese is converted between Simplified and Traditional on this Mac (OpenCC), words as well as characters, with no API call. Other text, such as an English reply, goes to the engine below.'
   if (s.engine === 'apple') {
     if (appleCaps && !appleCaps.available) return 'Apple on-device is unavailable: ' + appleCaps.reason
     return 'Apple on-device: nothing leaves this Mac, and a reply is translated in under a second. Weaker with technical terms. Language packs: System Settings → General → Language & Region → Translation Languages.'
@@ -739,7 +766,9 @@ export function register(on, options = {}) {
     if (arg && arg !== 'on' && arg !== 'off') return { text: 'Usage: /fanyi, /fanyi on, /fanyi off or /fanyi settings' }
     const value = arg ? arg === 'on' : !(await isEnabled($))
     await updateSettings($, { enabled: value })
-    return { text: value ? 'Fanyi on: prompts in your language are translated to English, replies get a translation.' : 'Fanyi off: prompts are sent as typed, replies are not translated.' }
+    const { claude_language } = await getSettings($)
+    const to = CLAUDE_LANGUAGES.find(([tag]) => tag === claude_language)?.[1] ?? 'English'
+    return { text: value ? `Fanyi on: prompts in your language are translated to ${to}, replies get a translation.` : 'Fanyi off: prompts are sent as typed, replies are not translated.' }
   })
 
   // A one-line toggle above the prompt: "Fanyi ● On  ⚙", clicked or pressed
@@ -762,6 +791,7 @@ export function register(on, options = {}) {
           dimColor: !isOn,
           onPress: () => updateSettings($, { enabled: !isOn }),
         }),
+        ...(scriptPair(s) ? [Text({ dimColor: true, children: '· ' + scriptPair(s) })] : []),
         Text({ dimColor: true, children: '·' }),
         Button({ key: 'fanyi-settings', label: '⚙', plain: true, dimColor: true, onPress: () => openSettings($) }),
       ],
@@ -807,6 +837,13 @@ export function register(on, options = {}) {
           onSelect: (v) => updateSettings($, { language: v }),
         }),
         Select({
+          key: 'fanyi-claude-language',
+          label: "Claude's language",
+          value: s.claude_language,
+          options: CLAUDE_LANGUAGES.map(([value, label]) => ({ value, label })),
+          onSelect: (v) => updateSettings($, { claude_language: v }),
+        }),
+        Select({
           key: 'fanyi-detection',
           label: 'Detection',
           value: s.detection,
@@ -823,7 +860,7 @@ export function register(on, options = {}) {
     })
   })
 
-  // Input: a prompt in the user's language reaches Claude in English; the server decides
+  // Input: a prompt in the user's language reaches Claude in Claude's language; the server decides
   // whether it needs translating
   on('prompt.submit', async ($, e, next) => {
     const t = e.text
@@ -886,7 +923,7 @@ export function register(on, options = {}) {
     })
   })
 
-  // Display: show the prompt as typed, with the English that was sent dimmed under it
+  // Display: show the prompt as typed, with what was sent dimmed under it
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     if (!(await isEnabled($))) return next(e)
     const original = prompts.get(e.props.text) ?? (await loadSaved($)).prompts.get(e.props.text)

@@ -15,8 +15,10 @@ test('a reply block with no translation draws unchanged', { options: { api_key: 
   expect(drawn).toBe('untouched')
 })
 
-// The translator server, stood in for beneath the plugin: `fail` attempts fail first.
-function translator(on: any, { fail = 0, offline = 0, apple = null as any, mergeBatches = false } = {}) {
+// The translator server, stood in for beneath the plugin: `fail` attempts fail first;
+// `pollError`, when set, is what every finished job reports instead of a translation, and
+// `translateError` what every one-shot translation fails with.
+function translator(on: any, { fail = 0, offline = 0, apple = null as any, mergeBatches = false, pollError = '', translateError = '' } = {}) {
   const calls: string[] = []
   let failures = fail
   // The server is not connected for its first `offline` connection attempts (a session starting)
@@ -43,6 +45,7 @@ function translator(on: any, { fail = 0, offline = 0, apple = null as any, merge
     if (e.tool === 'api_key_status') return { value: { content: [{ type: 'text', text: JSON.stringify({ isSet: true, source: 'config', hint: '…abcd' }) }] } }
     if (e.tool === 'set_api_key') return { value: { content: [{ type: 'text', text: JSON.stringify({ isSet: !!e.args.key, source: 'keychain', hint: e.args.key ? '…' + e.args.key.slice(-4) : null }) }] } }
     if (e.tool === 'capabilities') return { value: { content: [{ type: 'text', text: JSON.stringify({ apple: apple ?? { available: true } }) }] } }
+    if (e.tool === 'translate' && translateError) return { value: { isError: true, content: [{ type: 'text', text: translateError }] } }
     if (e.tool === 'translate') {
       const text = e.args?.text ?? ''
       if (/^Already /.test(text)) return { value: { content: [{ type: 'text', text: JSON.stringify({ skipped: true }) }] } }
@@ -54,6 +57,7 @@ function translator(on: any, { fail = 0, offline = 0, apple = null as any, merge
       }
       return { value: { content: [{ type: 'text', text: JSON.stringify({ text: 'EN: ' + text }) }] } }
     }
+    if (e.tool === 'translate_poll' && pollError) return { value: { content: [{ type: 'text', text: JSON.stringify({ text: 'memory leak', done: true, error: pollError }) }] } }
     if (e.tool === 'translate_poll') return { value: { content: [{ type: 'text', text: JSON.stringify({ text: '译文：' + 'ok', done: true, error: null }) }] } }
     return { value: { isError: true, content: [{ type: 'text', text: 'unexpected ' + e.tool }] } }
   })
@@ -84,6 +88,21 @@ test('a failed translation is retried, the box saying so meanwhile', { options: 
   await clock.advance(10000)
   expect(calls.filter((c) => c === 'translate_start').length).toBe(3)
   expect(shows(await draw($, 'A block whose first attempts are rate limited.'), '译文：ok')).toBe(true)
+})
+
+test('a translation that keeps coming back in the wrong language is tried 3 times at most, then its box is dropped', { options: { api_key: 'k' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const calls = translator(on, { pollError: 'The translation into Traditional Chinese came back in another language' })
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e) => $.ui.resolve(e).Text({ children: e.props.text }))
+  const text = 'An English reply in a Simplified-Traditional conversation.'
+  await draw($, text)
+  await clock.advance(60000)
+  expect(calls.filter((c) => c === 'translate_start').length).toBe(3)
+  // Redrawn later, it gets no box and no new attempts
+  expect(shows(await draw($, text), 'Translat')).toBe(false)
+  await clock.advance(60000)
+  expect(calls.filter((c) => c === 'translate_start').length).toBe(3)
+  expect((calls as any).logged.join(' ')).toContain('came back in another language')
 })
 
 // The plugin's store, stood in for beneath the plugin: what a resumed session finds on disk.
@@ -211,6 +230,25 @@ test('the settings pane changes the language, kept in the store and applied to t
   expect((kept.get('settings') as any).language).toBe('ja')
   await $.prompt.submit({ text: 'ログインを直して' } as any)
   expect((calls as any).lastArgs?.language).toBe('ja')
+})
+
+test('Claude\'s language picked in the pane goes with the next call, shows on the toggle and keeps its own saved translations', { options: { api_key: 'k' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const calls = translator(on)
+  const kept = store(on)
+  on('ui.render', { component: 'Pane' }, async ($, e) => $.ui.resolve(e).Box({}))
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e) => $.ui.resolve(e).Box({}))
+  on('prompt.submit', async ($, e) => ({ text: e.text }))
+  const band = () => $.ui.render({ component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isWorking: false } } as any)
+  expect(shows(await band(), '简→繁')).toBe(false)
+  expect(shows(await pane($), '繁體中文')).toBe(true)
+  await ($.ui as any).select({ plugin: 'fanyi', key: 'fanyi-claude-language', value: 'zh-Hant' })
+  expect((kept.get('settings') as any).claude_language).toBe('zh-Hant')
+  expect(shows(await band(), '简→繁')).toBe(true)
+  await $.prompt.submit({ text: '帮我看看内存问题' } as any)
+  expect((calls as any).lastArgs?.claude_language).toBe('zh-Hant')
+  await clock.advance(5000)
+  expect(kept.has('translations:api:deepseek-v4.1-flash:zh-Hans>zh-Hant')).toBe(true)
 })
 
 test('picking Apple on-device where it is unavailable keeps the engine and says why', { options: { api_key: 'k' } }, async ($, on) => {
@@ -342,6 +380,26 @@ test('a tool row whose title is its description shows the translation under it',
   expect(seen).toEqual({ file_path: '/tmp/x' })
   await clock.advance(100)
   expect(calls.filter((c) => c === 'translate').length).toBe(before)
+})
+
+test('a tool row whose translation keeps failing is tried 3 times at most, then drawn in English', { options: { api_key: 'k' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const calls = translator(on, { translateError: 'The translation into Traditional Chinese came back in another language' })
+  let seen: any = null
+  on('ui.render', { component: 'ToolUse' }, async ($: any, e: any) => {
+    seen = e.props.input
+    return $.ui.resolve(e).Text({ children: 'row' })
+  })
+  const row = () =>
+    $.ui.render({ component: 'ToolUse', surface: 'terminal', props: { tool_use_id: 'toolu_1', tool: 'Bash', input: { command: 'ls', description: 'List the files' }, isRunning: false, isErrored: false, isInterrupted: false } } as any)
+  await row()
+  await clock.advance(60000)
+  expect(calls.filter((c) => c === 'translate').length).toBe(3)
+  // Redrawn later, it stays English and costs no new attempts
+  await row()
+  await clock.advance(60000)
+  expect(seen.description).toBe('List the files')
+  expect(calls.filter((c) => c === 'translate').length).toBe(3)
 })
 
 test('the row of an answered question draws each question bilingual, its answers re-keyed to match', { options: { api_key: 'k' } }, async ($, on) => {
