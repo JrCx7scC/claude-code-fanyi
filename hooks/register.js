@@ -328,9 +328,11 @@ function skipReply($, key) {
   $.ui.invalidate('ui.render')
 }
 
-// Removes a reply's translation box after a failure and reports why
+// Removes a reply's translation box after a failure and reports why. The failure is remembered
+// for this session, so a redraw doesn't start the attempts over; it isn't saved, so a restart or
+// another engine or language tries again.
 function dropReply($, key, err) {
-  replies.delete(key)
+  remember(replies, key, { text: '', done: true, skipped: true, failed: true })
   $.ui.invalidate('ui.render')
   logFailure($, err)
 }
@@ -417,7 +419,13 @@ async function flushPhrases($) {
     }
   }
   for (const key of keys) pending.delete(key)
-  if (!texts || gen !== generation) return
+  if (gen !== generation) return
+  // Given up: drawn untranslated for the rest of this session, not retried on every redraw;
+  // nothing is saved, so a restart tries again
+  if (!texts) {
+    for (const key of keys) remember(phrases, key, '')
+    return
+  }
   keys.forEach((key, i) => {
     remember(phrases, key, texts[i])
     save($, 'replies', blockKey(key), texts[i])

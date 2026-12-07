@@ -417,19 +417,31 @@ async function streamApi(job, args, settings) {
 // Text in quotes, captured whole: "…" “…” 「…」 『…』 '…' ‘…’
 const QUOTED = /("[^"\n]*"|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|'[^'\n]*'|‘[^’\n]*’)/
 
+const isChineseScript = (lang) => lang.base === 'zh' && ['Hans', 'Hant'].includes(lang.script)
+
+// Whether a text is mostly Chinese, judged on its prose
+function isMostlyChinese(text) {
+  const prose = proseOf(text)
+  const letters = (prose.match(/\p{L}/gu) || []).length
+  return letters > 0 && (prose.match(/\p{Script=Han}/gu) || []).length / letters >= 0.5
+}
+
+// Text converted to a Chinese script, its code, link targets and URLs kept
+function toScript(text, script) {
+  const { segments, rebuild } = splitMarkdown(text)
+  return rebuild(segments.map((s) => convertChinese(s, script)))
+}
+
 function convertLocally(text, to, settings) {
   const user = describeLanguage(settings.language)
   const target = to === 'en' ? describeLanguage(settings.claude_language) : user
-  if (target.base !== 'zh' || !['Hans', 'Hant'].includes(target.script)) return null
-  const prose = proseOf(text)
-  const han = (prose.match(/\p{Script=Han}/gu) || []).length
+  if (!isChineseScript(target)) return null
   if (to === 'en') {
     // Only what the user wrote in Chinese; anything else goes to the engine
-    if (user.base !== 'zh' || !han) return null
-  } else {
-    // Mostly Chinese; an English reply goes to the engine
-    const letters = (prose.match(/\p{L}/gu) || []).length
-    if (!letters || han / letters < 0.5) return null
+    if (user.base !== 'zh' || !/\p{Script=Han}/u.test(proseOf(text))) return null
+  } else if (!isMostlyChinese(text)) {
+    // An English reply goes to the engine
+    return null
   }
   const { segments, rebuild } = splitMarkdown(text)
   // Toward Claude, quoted text is what the user wants verbatim (a message, a string to search
@@ -437,6 +449,24 @@ function convertLocally(text, to, settings) {
   const convert = (s) => (to === 'en' ? s.split(QUOTED).map((p, i) => (i % 2 ? p : convertChinese(p, target.script))).join('') : convertChinese(s, target.script))
   const out = rebuild(segments.map(convert))
   return out === text ? { skipped: true } : { text: out }
+}
+
+// The settings to translate a reply with when Claude should have written in Chinese but didn't
+// (an English reply in a Simplified ⇄ Traditional conversation): the engine translates it into
+// Claude's script, and that is converted to the user's here, the same way as Claude's Chinese.
+// The translation must come back mostly Chinese; otherwise it fails, and the mod retries it.
+function fallbackOf(to, settings) {
+  if (to !== 'local') return null
+  const user = describeLanguage(settings.language)
+  const claude = describeLanguage(settings.claude_language)
+  if (!isChineseScript(user) || !isChineseScript(claude)) return null
+  return { settings: { ...settings, language: settings.claude_language }, script: user.script, name: claude.name }
+}
+
+// The fallback's translation checked and converted to the user's script
+function fromFallback(out, fallback) {
+  if (!isMostlyChinese(out)) throw new Error(`The translation into ${fallback.name} came back in another language`)
+  return toScript(out, fallback.script)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -456,10 +486,14 @@ async function translate(args) {
   const local = convertLocally(args.text, args.to, settings)
   if (local) return JSON.stringify(local)
   if ((await needsTranslation(args.text, args.to, settings)) === false) return JSON.stringify({ skipped: true })
-  const out = settings.engine === 'apple' ? await translateApple(args, settings) : await translateApi(args, settings)
+  const fallback = fallbackOf(args.to, settings)
+  const using = fallback ? fallback.settings : settings
+  let out = using.engine === 'apple' ? await translateApple(args, using) : await translateApi(args, using)
   // A model asked to judge sometimes copies the text back instead of answering with the marker
   const same = out.trim() === args.text.trim()
-  return JSON.stringify(out.trim() === SKIP || same ? { skipped: true } : { text: out })
+  if (out.trim() === SKIP || same) return JSON.stringify({ skipped: true })
+  if (fallback) out = fromFallback(out, fallback)
+  return JSON.stringify({ text: out })
 }
 
 // Job id → { text, done, error, skipped }
@@ -473,9 +507,9 @@ async function startJob(args) {
   if (!local && (await needsTranslation(args.text, args.to, settings)) === false) return JSON.stringify({ skipped: true })
   const id = String(nextJob++)
   // Converted here: a job that is already done
-  const job = local ? { text: local.text, done: true, error: null } : { text: '', done: false, error: null }
+  const job = local ? { text: local.text, done: true, error: null } : { text: '', done: false, error: null, fallback: fallbackOf(args.to, settings) }
   jobs.set(id, job)
-  if (!local) runJob(job, args, settings)
+  if (!local) runJob(job, args, job.fallback ? job.fallback.settings : settings)
   return JSON.stringify({ job: id })
 }
 
@@ -485,6 +519,7 @@ async function runJob(job, args, settings) {
     if (settings.engine === 'apple') job.text = await translateApple(args, settings)
     else await streamApi(job, args, settings)
     if (!job.text.trim()) throw new Error('The translation came back empty')
+    if (job.fallback && job.text.trim() !== SKIP) fromFallback(job.text, job.fallback)
   } catch (err) {
     job.error = String(err.message || err)
   }
@@ -499,7 +534,9 @@ function pollJob({ job: id }) {
   const text = job.text.trim()
   if (text === SKIP) return JSON.stringify({ skipped: true, done: job.done, error: null })
   // Text that may still turn out to be the skip marker is held back
-  const shown = SKIP.startsWith(text) ? '' : text
+  let shown = SKIP.startsWith(text) ? '' : text
+  // A fallback streams in Claude's script and is shown in the user's
+  if (job.fallback && shown) shown = toScript(shown, job.fallback.script)
   return JSON.stringify({ text: shown, done: job.done, error: job.error })
 }
 
